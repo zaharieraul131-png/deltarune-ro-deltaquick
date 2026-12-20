@@ -27,13 +27,18 @@ def restore(text, tokens):
 
 def fast_gt(text):
     r = SESSION.post(
-        "https://googleapis.com",
+        "https://translate.googleapis.com/translate_a/single",
         params={"client": "gtx", "sl": "auto", "tl": "ro", "dt": "t"},
         data={"q": text},
         timeout=10
     )
     r.raise_for_status()
-    return "".join(seg for seg in r.json() if seg and seg)
+    result = r.json()
+    segments = result[0] if result else []
+    translated = "".join(segment[0] for segment in segments if segment and segment[0])
+    if not translated:
+        raise RuntimeError("Google Translate returned an empty result")
+    return translated
 
 def make_batches(items, max_chars=4500):
     batches, cur, cur_len = [], [], 0
@@ -49,12 +54,15 @@ def make_batches(items, max_chars=4500):
     return batches
 
 def translate_batch(batch):
-    joined = "\n###\n".join(x for x in batch)
+    joined = "\n###\n".join(item[2] for item in batch)
     try:
         res = fast_gt(joined)
         parts = re.split(r'\s*###\s*', res)
         if len(parts) == len(batch):
-            return [(batch[i], restore(parts[i], batch[i])) for i in range(len(batch))]
+            return [
+                (batch[i][0], restore(parts[i], batch[i][3]))
+                for i in range(len(batch))
+            ]
     except Exception:
         pass
     out = []

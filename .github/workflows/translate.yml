@@ -1,6 +1,17 @@
-name: Clean Build & Publish v2.2.0
+name: Build and publish Romanian translation
+
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag"
+        required: true
+        default: "v2.2.1"
+      prerelease:
+        description: "Mark the release as a prerelease"
+        required: false
+        default: "false"
+        type: boolean
 
 permissions:
   contents: write
@@ -12,300 +23,49 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - run: pip install requests
-
-      - name: Full 5-Chapter Translation, Color-Tag Fix, Choice Fix & Audit (v2.2.0)
+      - name: Validate JSON and Python
         run: |
-          BASE_COMMIT=$(git log --reverse --format="%H" -- chapter1/strings.json | head -n 1)
-          git checkout "$BASE_COMMIT" -- strings.json chapter1 chapter2 chapter3 chapter4 chapter5
-          python -u - << 'EOF'
-          import json, os, re, sys, time, requests
-          from concurrent.futures import ThreadPoolExecutor
+          python3 -m py_compile run.py translate.py
+          python3 - <<'PY'
+          import glob
+          import json
+          import sys
 
-          S = requests.Session()
-          S.mount("https://", requests.adapters.HTTPAdapter(pool_connections=15, pool_maxsize=15))
-          URL = "https://" + ".".join(["translate", "googleapis", "com"]) + "/translate_a/single"
+          files = glob.glob("**/*.json", recursive=True)
+          errors = []
+          for filename in files:
+              try:
+                  with open(filename, "r", encoding="utf-8") as source:
+                      json.load(source)
+              except Exception as error:
+                  errors.append(f"{filename}: {error}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              raise SystemExit(1)
+          print(f"Validated {len(files)} JSON files")
+          PY
 
-          SUBS = {
-              "ă":"a","â":"a","î":"i","ș":"s","ş":"s","ț":"t","ţ":"t",
-              "Ă":"A","Â":"A","Î":"I","Ș":"S","Ş":"S","Ț":"T","Ţ":"T","„":'"',"”":'"',"“":'"',"’":"'"
-          }
-          TAG_RE = re.compile(r"(\\[A-Za-z][0-9A-Za-z]?|\\n|\^[0-9]|~[0-9]|&|/|\*|%|\{[^}]+\}|\[[^\]]+\])")
-
-          CHAR_PX = {
-              'i': 4, 'l': 4, '!': 4, '.': 4, ',': 4, ':': 4, ';': 4, "'": 4, '|': 4,
-              't': 6, 'f': 6, 'r': 6, 'j': 6, 'I': 6, ' ': 6, '-': 6, '(': 6, ')': 6, '"': 6,
-              'W': 10, 'M': 10, 'O': 9, 'Q': 9, 'G': 9, 'D': 9, 'm': 10, 'w': 10, '@': 10, '%': 10
-          }
-
-          def pixel_width(s):
-              return sum(CHAR_PX.get(ch, 8) for ch in TAG_RE.sub("", s))
-
-          def clean_ro(t):
-              for k, v in SUBS.items():
-                  t = t.replace(k, v)
-              return re.sub(r"([a-z])([A-Z])", r"\1 \2", t)
-
-          def protect(v):
-              toks, out, i, n = [], [], 0, len(v)
-              while i < n:
-                  ch = v[i]
-                  if ch == "\\":
-                      # Grab 3 chars for all multi-char tags including \cY, \cW, \cR, \E0, \F1, \M2, \C1
-                      end = min(n, i + 3) if i + 2 < n and v[i+1] in "MEFCSWTfc" else min(n, i + 2)
-                      toks.append(v[i:end])
-                      out.append(f" XTOK{len(toks)-1}X ")
-                      i = end
-                  elif ch in "^~" and i + 1 < n and v[i+1].isdigit():
-                      toks.append(v[i:i+2])
-                      out.append(f" XTOK{len(toks)-1}X ")
-                      i += 2
-                  elif ch in "&/*%#":
-                      toks.append(ch)
-                      out.append(f" XTOK{len(toks)-1}X ")
-                      i += 1
-                  else:
-                      out.append(ch)
-                      i += 1
-              c = "".join(out)
-              letters = [x for x in c if x.isalpha()]
-              wu = len(letters) > 2 and all(x.isupper() for x in letters)
-              if wu:
-                  c = " ".join(w if w.startswith("XTOK") else w.lower() for w in c.split(" "))
-              return c, toks, wu
-
-          def restore(t, toks, wu):
-              if wu:
-                  t = " ".join(w if "xtok" in w.lower() else w.upper() for w in t.split(" "))
-              for i, tk in enumerate(toks):
-                  # Keep spaces around color tags (\cY, \cW, \cR) so words never glue to color switches
-                  rep = f" {tk} " if tk.startswith("\\c") else tk
-                  t = re.sub(rf"\s*XTOK{i}X\s*", lambda _, r=rep: r, t, flags=re.IGNORECASE)
-              t = re.sub(r" {2,}", " ", t)
-              t = re.sub(r"\s+([?!.,:;])", r"\1", t)
-              return clean_ro(t).strip()
-
-          def gt(txt, sl="en"):
-              for attempt in range(5):
-                  r = S.get(URL, params={"client": "gtx", "sl": sl, "tl": "ro", "dt": "t", "q": txt}, timeout=12)
-                  if r.status_code == 200:
-                      first = list(r.json()).pop(0)
-                      return "".join(list(seg).pop(0) for seg in first if seg and list(seg).pop(0))
-                  if r.status_code == 429:
-                      time.sleep(3 * (attempt + 1))
-                      continue
-                  raise RuntimeError(f"HTTP {r.status_code}")
-              raise RuntimeError("Rate limited")
-
-          def run_batch(args):
-              batch, sl = args
-              joined = "\n\n|||\n\n".join(p for (k, o, p, toks, wu) in batch)
-              raw = gt(joined, sl)
-              parts = [p.strip() for p in raw.split("|||")]
-              if len(parts) == len(batch):
-                  return [(k, restore(part, toks, wu)) for (k, o, p, toks, wu), part in zip(batch, parts)]
-              return [(k, restore(gt(p, sl), toks, wu)) for k, o, p, toks, wu in batch]
-            
-          COMPACT_RULES = [
-              (r"\bde fapt\b", ""), (r"\bun pic\b", ""), (r"\bchiar acum\b", "acum"),
-              (r"\bfoarte mult\b", "mult"), (r"\bfoarte\b", ""), (r"\bchiar\b", ""),
-              (r"\bpe care\b", "ce"), (r"\bpentru ca\b", "ca"), (r"\bin acest\b", "in"),
-              (r"\bacest\b", ""), (r"\baceasta\b", ""), (r"\baceia\b", ""),
-              (r"\bdespre asta\b", "de asta"), (r"\basa ca\b", "deci"), (r"\bsi apoi\b", "apoi"),
-              (r"\bpentru a\b", "sa"), (r"\bin mod\b", ""), (r"\bintr-adevar\b", ""),
-              (r"\bcu adevarat\b", ""), (r"\bpur si simplu\b", "doar"), (r"\bla fel de\b", "tot"),
-          ]
-
-          def compact_once(text):
-              out = text
-              for pat, rep in COMPACT_RULES:
-                  new_out = re.sub(pat, rep, out, count=1, flags=re.IGNORECASE)
-                  if new_out != out:
-                      out = re.sub(r" {2,}", " ", new_out)
-                      return re.sub(r"\s+([?!.,:;])", r"\1", out).strip()
-              return out
-
-          def wrap_px(text, max_px):
-              text = re.sub(r" {2,}", " ", text).strip()
-              if not text:
-                  return []
-              words, lines, cur = text.split(" "), [], ""
-              # Account for 16px bullet indent on wrapped lines
-              indent_px = 16 if text.lstrip().startswith("*") else 0
-              for w in words:
-                  if w in ("?", "!", ".", ",", ":", ";") and cur:
-                      cur += w
-                      continue
-                  cand = f"{cur} {w}".strip() if cur else w
-                  limit_now = max_px if not lines else (max_px - indent_px)
-                  if cur and pixel_width(cand) > limit_now:
-                      lines.append(cur)
-                      cur = w
-                  else:
-                      cur = cand
-              if cur:
-                  lines.append(cur)
-              return lines
-
-          def layout_bullets(flat, max_px):
-              bullets = re.split(r"\s*(?<!^)(?=\*[A-Za-z0-9\"'(\[])", flat)
-              if len(bullets) >= 3:
-                  b1 = bullets.pop(0).rstrip()
-                  b2 = bullets.pop(0).lstrip().lstrip("*")
-                  bullets = [b1 + " " + b2] + bullets
-              lines = []
-              for b in bullets:
-                  lines.extend(wrap_px(b, max_px))
-              return lines
-
-          def solve_box(flat, base_px=154, max_allowed_px=164):
-              candidate = flat
-              for step in range(500):
-                  w_px = min(base_px + (step % 3) * 4, max_allowed_px)
-                  lines = layout_bullets(candidate, w_px)
-                  bullet_cnt = sum(1 for ln in lines if ln.lstrip().startswith("*"))
-                  max_lines = 2 if bullet_cnt >= 2 else 3
-                  if len(lines) <= max_lines and all(pixel_width(ln) <= max_allowed_px for ln in lines):
-                      return lines
-                  comp = compact_once(candidate)
-                  if comp != candidate:
-                      candidate = comp
-                  elif step >= 25:
-                      break
-              lines = layout_bullets(candidate, max_allowed_px)
-              while len(lines) > 3:
-                  lines[-2] = lines[-2] + " " + lines[-1]
-                  lines.pop()
-              return lines
-
-          def fix_choice_words(orig_en, ro_text):
-              orig_parts = [p.strip() for p in orig_en.split("#")]
-              ro_parts = [p.strip() for p in ro_text.split("#")]
-              out = []
-              for op, rp in zip(orig_parts, ro_parts):
-                  low = op.lower()
-                  if low == "yes":
-                      out.append("Da")
-                  elif low == "no":
-                      out.append("Nu")
-                  else:
-                      out.append(rp)
-              return "#".join(out)
-
-          def format_safe(key, orig_en, ro_text):
-              if not isinstance(ro_text, str) or not ro_text.strip():
-                  return ro_text
-              # Fix '#' choices (fixes 'nr' -> 'Nu' without adding padding spaces!)
-              if "#" in orig_en and not orig_en.strip().startswith("*"):
-                  return fix_choice_words(orig_en, ro_text)
-              if re.search(r"\\C[1-4]", ro_text):
-                  return re.sub(r"(\\C[1-4])\s*([^\n\\&/#]+)", lambda m: f"{m.group(1)}   {m.group(2).strip()}", ro_text)
-              is_dlg = ("DEVICE_CONTACT" in key) or orig_en.strip().startswith("*") or bool(re.match(r"^\\[A-Za-z][0-9A-Za-z]?\s*\*", orig_en.strip())) or orig_en.strip().endswith(("/", "/%", "%"))
-              if not is_dlg:
-                  return re.sub(r"\s*&\s*", " ", ro_text).strip()
-              if len(TAG_RE.sub("", ro_text).strip()) < 22:
-                  return ro_text
-              if "DEVICE_CONTACT" in key:
-                  ro_text = re.sub(r"&([?!.,:;])", r"\1", ro_text)
-                  return "".join(p if p in ("&", "\\n") else ("&".join(wrap_px(p, 152)) if p.strip() else p) for p in re.split(r"(&|\\n)", ro_text))
-
-              # Give Legend cutscene wide full-screen width (250px) so banners don't split in half
-              is_legend = "legend" in key.lower()
-              b_px = 240 if is_legend else 154
-              m_px = 260 if is_legend else 164
-
-              pages = re.split(r"(/%|/)", ro_text)
-              out_pages = []
-              for page in pages:
-                  if page in ("/%", "/") or not page.strip() or len(TAG_RE.sub("", page).strip()) < 20:
-                      out_pages.append(page)
-                      continue
-                  trailing = ""
-                  m_trail = re.search(r"(\s*%+\s*)$", page)
-                  if m_trail:
-                      trailing = m_trail.group(1)
-                      page = page[:m_trail.start()]
-                  page = re.sub(r"^((?:\\[A-Za-z][0-9A-Za-z]?)+)(?:\s*(?:&|\\n)\s*)+", r"\1", page.lstrip())
-                  page = re.sub(r"^(?:\s*(?:&|\\n)\s*)+", "", page)
-                  flat = re.sub(r" {2,}", " ", page.replace("&", " ").replace("\\n", " ")).strip()
-                  lines = solve_box(flat, b_px, m_px)
-                  out_pages.append("&".join(lines) + trailing if lines else page + trailing)
-              return "".join(out_pages)
-
-          audit_errors = []
-          for fp in ["strings.json"] + [f"chapter{i}/strings.json" for i in range(1, 6)]:
-              if not os.path.exists(fp):
-                  continue
-              sl = "auto" if fp == "strings.json" else "en"
-              with open(fp, "r", encoding="utf-8") as f:
-                  orig_data = json.load(f)
-              items = [(k, v) for k, v in orig_data.items() if isinstance(v, str) and any(c.isalpha() for c in TAG_RE.sub("", v))]
-              batches, cur, clen = [], [], 0
-              for k, v in items:
-                  p, toks, wu = protect(v)
-                  if cur and clen + len(p) + 9 > 2200:
-                      batches.append((cur, sl))
-                      cur, clen = [], 0
-                  cur.append((k, v, p, toks, wu))
-                  clen += len(p) + 9
-              if cur:
-                  batches.append((cur, sl))
-              ro_map = {}
-              with ThreadPoolExecutor(max_workers=8) as ex:
-                  for res in ex.map(run_batch, batches):
-                      for k, nv in res:
-                          ro_map[k] = nv
-              final_data = {}
-              for k, orig_v in orig_data.items():
-                  if k in ro_map:
-                      final_v = format_safe(k, orig_v, ro_map[k])
-                      if final_v.count("/") != orig_v.count("/") or final_v.count("%") != orig_v.count("%"):
-                          final_v = ro_map[k]
-                      if final_v.count("/") != orig_v.count("/") or final_v.count("%") != orig_v.count("%"):
-                          final_v = orig_v
-                      final_data[k] = final_v
-                      if not any(tag in k for tag in ("DEVICE_CONTACT", "credits", "shop")) and (orig_v.strip().startswith("*") or orig_v.strip().endswith(("/", "/%", "%"))):
-                          orig_max_l = max((len(pg.split("&")) for pg in re.split(r"/%|/", orig_v) if pg not in ("/%", "/")), default=3)
-                          allowed_l = max(3, orig_max_l)
-                          for pg in re.split(r"/%|/", final_v):
-                              if pg not in ("/%", "/") and len(pg.split("&")) > allowed_l:
-                                  audit_errors.append(f"{fp} [{k}]: >{allowed_l} lines")
-                  else:
-                      final_data[k] = orig_v
-              with open(fp, "w", encoding="utf-8") as f:
-                  json.dump(final_data, f, ensure_ascii=False, indent=2)
-              print(f"{fp}: verified {len(final_data)} keys")
-
-          print(f"\n=== AUDIT SUMMARY ===")
-          print(f"Total violations across all 5 chapters: {len(audit_errors)}")
-          if audit_errors:
-              sys.exit(1)
-          print("100% VERIFIED — COLOR TAGS, CHOICES, LEGEND & BULLET INDENTS FIXED!")
-          EOF
-
-      - name: Pack Zip and Commit
+      - name: Pack translation
         run: |
-          rm -rf delta-romanian.zip lang
-          mkdir -p lang
+          rm -rf lang
+          mkdir lang
           cp -r chapter1 chapter2 chapter3 chapter4 chapter5 settings.json strings.json lang/
           zip -r delta-romanian.zip lang
-          rm -rf lang
-          git config user.name "zaharieraul131-png"
-          git config user.email "zaharieraul131-png@://github.com"
-          git add -A
-          git commit -m "Fix color tags (\cY/\cW), 'No'->'Nu' choices, Legend width & bullet indent (v2.2.0)" || echo "No changes"
-          git push
 
-            - name: Publish v2.2.0 GitHub Release
+      - name: Publish GitHub release
         env:
-          GH_TOKEN: ${{ secrets.MY_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete v2.2.0 --cleanup-tag -y || true
-          git push origin :refs/tags/v2.2.0 || true
-          gh release create v2.2.0 delta-romanian.zip --title "Deltarune Romanian Translation (Chapters 1–5) v2.2.0" --notes "Full Romanian translation pack for Deltarune (Chapters 1–5) on Android (DeltaQuick)."
+          tag="${{ inputs.release_tag }}"
+          gh release delete "$tag" --cleanup-tag -y || true
+          prerelease="${{ inputs.prerelease }}"
+          args=(--title "Deltarune Romanian Translation (Chapters 1-5) ${tag}" --notes "Full Romanian translation pack for Deltarune (Chapters 1-5) on Android (DeltaQuick).")
+          if [ "$prerelease" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$tag" delta-romanian.zip "${args[@]}"
           
